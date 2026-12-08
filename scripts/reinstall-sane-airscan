@@ -1,0 +1,32 @@
+#!/bin/sh
+# Reinstall the locally built sane-airscan backend into the current Homebrew
+# sane-backends library directory.
+#
+# Run this after `brew upgrade sane-backends` (or any upgrade that changes the
+# sane-backends version), because the upgrade recreates lib/sane and removes the
+# backend.
+set -eu
+
+SRC="$HOME/.local/share/sane-airscan/libsane-airscan.1.so"
+if [ ! -f "$SRC" ]; then
+  echo "missing $SRC (run install.sh first)" >&2
+  exit 1
+fi
+
+LIBDIR="$(pkg-config --variable=libdir sane-backends 2>/dev/null || true)"
+if [ -z "${LIBDIR:-}" ]; then
+  echo "pkg-config could not find sane-backends. Install it: brew install sane-backends" >&2
+  exit 1
+fi
+
+DEST="$LIBDIR/sane"
+mkdir -p "$DEST"
+cp "$SRC" "$DEST/libsane-airscan.1.so"
+ln -sf libsane-airscan.1.so "$DEST/libsane-airscan.so"
+
+ETC="$(brew --prefix)/etc/sane.d"
+if [ -d "$ETC" ] && ! grep -qxF airscan "$ETC/dll.conf" 2>/dev/null; then
+  printf 'airscan\n' >> "$ETC/dll.conf"
+fi
+
+echo "Reinstalled backend into $DEST"

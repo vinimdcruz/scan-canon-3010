@@ -1,0 +1,154 @@
+#!/bin/sh
+# scan-canon: scan on Canon PIXMA G3010 (Wi-Fi, WSD via sane-airscan)
+# Usage: scan-canon [--res 150|300|600] [--gray] [--intent Document|Photo]
+#                   [--max-size 3M] [--lossless] [--png|--pdf]
+#                   [--outdir DIR] [--no-open] [--list]
+set -eu
+
+PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH
+
+CONF_DIR="$HOME/.local/share/sane-airscan/sane.d"
+mkdir -p "$CONF_DIR"
+SANE_CONFIG_DIR="$CONF_DIR"; export SANE_CONFIG_DIR
+PRINTER_HOST="EE26D6000000.local"
+
+RES=300; MODE=Color; INTENT=""; MAXBYTES=3000000; LOSSLESS=0; FMT=pdf
+OUTDIR="$HOME/Documents/Scans"; OPENIT=1; LISTONLY=0
+
+parse_size() {
+  n="${1%[kKmMgG]}"
+  s="${1#"$n"}"
+  case "$s" in
+    [kK]) n=$((n*1024));;
+    [mM]) n=$((n*1024*1024));;
+    [gG]) n=$((n*1024*1024*1024));;
+  esac
+  printf '%s' "$n"
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --res) RES="$2"; shift 2;;
+    --gray) MODE=Gray; shift;;
+    --intent) INTENT="$2"; shift 2;;
+    --max-size) MAXBYTES=$(parse_size "$2"); shift 2;;
+    --lossless) LOSSLESS=1; shift;;
+    --png) FMT=png; shift;;
+    --pdf) FMT=pdf; shift;;
+    --outdir) OUTDIR="$2"; shift 2;;
+    --no-open) OPENIT=0; shift;;
+    --list) LISTONLY=1; shift;;
+    -h|--help) sed -n '2,4p' "$0"; exit 0;;
+    *) echo "invalid option: $1" >&2; exit 2;;
+  esac
+done
+
+resolve_ip() {
+  ip=""
+  if command -v dscacheutil >/dev/null 2>&1; then
+    ip=$(dscacheutil -q host -a name "$PRINTER_HOST" 2>/dev/null | awk '/ip_address:/{print $2; exit}')
+  fi
+  if [ -z "${ip:-}" ]; then
+    ip=$(ping -c1 -t1 "$PRINTER_HOST" 2>/dev/null | sed -n 's/.*(\([0-9.]*\)).*/\1/p' | head -1)
+  fi
+  printf '%s' "${ip:-}"
+}
+
+IP=$(resolve_ip)
+if [ -z "$IP" ]; then
+  echo "Could not find the printer ($PRINTER_HOST). Check it is on and on the same Wi-Fi." >&2
+  exit 1
+fi
+
+printf 'airscan\n' > "$CONF_DIR/dll.conf"
+
+{
+  echo "[devices]"
+  echo "\"Canon G3010 series\" = http://$IP:80/wsd/scanservice.cgi, wsd"
+  echo
+  echo "[options]"
+  echo "discovery = disable"
+  echo "model = hardware"
+} > "$CONF_DIR/airscan.conf"
+
+DEV=$(scanimage -L 2>/dev/null | awk '/is a WSD Canon G3010/{sub(/^device ./,""); sub(/. is a.*/,""); print; exit}')
+if [ -z "$DEV" ]; then
+  echo "Scanner not detected at $IP. Make sure the printer is idle and try again." >&2
+  exit 1
+fi
+
+if [ "$LISTONLY" = "1" ]; then
+  echo "OK: $DEV (ip=$IP)"
+  exit 0
+fi
+
+mkdir -p "$OUTDIR"
+STAMP=$(date +%Y%m%d-%H%M%S)
+TMP=$(mktemp -t canon-scan.XXXXXX).png
+
+echo "Scanning ($RES dpi, $MODE) at $IP ..."
+if [ -n "$INTENT" ]; then
+  scanimage -d "$DEV" --resolution "$RES" --mode "$MODE" --scan-intent "$INTENT" --format=png --output-file="$TMP"
+else
+  scanimage -d "$DEV" --resolution "$RES" --mode "$MODE" --format=png --output-file="$TMP"
+fi
+
+# Encode a JPEG whose size fits within maxbytes (best quality that fits).
+encode_jpeg() {
+  src="$1"; dst="$2"; maxbytes="$3"
+  q=92
+  while [ "$q" -ge 20 ]; do
+    if [ "$MODE" = "Gray" ]; then
+      magick "$src" -colorspace Gray -strip -quality "$q" "$dst"
+    else
+      magick "$src" -strip -sampling-factor 2x2 -quality "$q" "$dst"
+    fi
+    sz=$(wc -c < "$dst" | tr -d '[:space:]')
+    [ "$sz" -le "$maxbytes" ] && return 0
+    q=$((q-3))
+  done
+  return 0
+}
+
+case "$FMT" in
+  pdf)
+    OUT="$OUTDIR/scan-$STAMP.pdf"
+    if [ "$LOSSLESS" = "1" ]; then
+      img2pdf --imgsize "${RES}dpi" "$TMP" -o "$OUT" >/dev/null 2>&1 \
+        || sips -s format pdf "$TMP" --out "$OUT" >/dev/null 2>&1
+    else
+      JPG="$(mktemp -t canon-scan.XXXXXX).jpg"
+      margin=$((MAXBYTES/100 + 16384))
+      target=$((MAXBYTES-margin))
+      encode_jpeg "$TMP" "$JPG" "$target"
+      img2pdf --imgsize "${RES}dpi" "$JPG" -o "$OUT" >/dev/null 2>&1
+      rm -f "$JPG"
+      # Safety net: if the PDF still exceeds the limit, shrink and rebuild.
+      if [ "$(wc -c < "$OUT" | tr -d '[:space:]')" -gt "$MAXBYTES" ]; then
+        JPG="$(mktemp -t canon-scan.XXXXXX).jpg"
+        encode_jpeg "$TMP" "$JPG" "$((MAXBYTES/2))"
+        img2pdf --imgsize "${RES}dpi" "$JPG" -o "$OUT" >/dev/null 2>&1
+        rm -f "$JPG"
+      fi
+      final=$(wc -c < "$OUT" | tr -d '[:space:]')
+      if [ "$final" -gt "$MAXBYTES" ]; then
+        echo "warning: could not fit under $MAXBYTES bytes at ${RES}dpi (got $final). Try --res 150 or --gray." >&2
+      fi
+    fi
+    ;;
+  png)
+    OUT="$OUTDIR/scan-$STAMP.png"
+    cp "$TMP" "$OUT"
+    ;;
+  *)
+    echo "invalid format: $FMT" >&2; rm -f "$TMP"; exit 2
+    ;;
+esac
+
+rm -f "$TMP"
+SIZE=$(wc -c < "$OUT" | tr -d ' ')
+echo "$OUT ($SIZE bytes)"
+if [ "$OPENIT" = "1" ]; then
+  open "$OUT" >/dev/null 2>&1 || true
+fi

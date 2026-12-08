@@ -1,0 +1,13 @@
+# Example ~/.local/share/sane-airscan/sane.d/airscan.conf
+#
+# scan-canon rewrites this file on every run, resolving the printer IP from its
+# Bonjour hostname, so you normally do not need to edit it. Use this as a
+# reference if you configure a device by hand (replace the IP / hostname and the
+# device name to match your unit).
+
+[devices]
+"Canon G3010 series" = http://192.168.0.89:80/wsd/scanservice.cgi, wsd
+
+[options]
+discovery = disable
+model = hardware
